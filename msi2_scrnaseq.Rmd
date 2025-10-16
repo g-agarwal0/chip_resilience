@@ -1,0 +1,268 @@
+---
+title: "scRNA-seq Analysis"
+author: "Gaurav Agarwal"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r}
+set.seed(123)
+
+# Load packages
+library(Cairo)
+library(tidyverse)
+library(ggplot2)
+library(gridExtra)
+library(Seurat)
+library(symphony)
+library(patchwork)
+library(BoneMarrowMap)
+library(harmony)
+library(RColorBrewer)
+library(viridis)
+library(ggrepel)
+library(gridExtra)
+library(MAST)
+library(scrubletR)
+library(reticulate)
+library(stringr)
+
+# Theme
+my_theme <- theme(
+	axis.line=element_blank(),
+	axis.text.x=element_blank(),
+	axis.text.y=element_blank(),
+	axis.ticks=element_blank(),
+	axis.title.x=element_blank(),
+	axis.title.y=element_blank(),
+	legend.position="none",
+	panel.background=element_blank(),
+	panel.border=element_blank(),
+	panel.grid.major=element_blank(),
+	panel.grid.minor=element_blank(),
+	plot.background=element_blank()
+)
+
+sample_colors <- brewer.pal(8, 'Set2')[c(1,2,3,4,5,6)]
+```
+
+# Load data
+
+```{r}
+# Load in Seurat objects
+dirs <- c("AAV_don1", "AAV_don2", "ENH_don1", "ENH_don2", "KO_don1", "KO_don2")
+
+for (x in dirs) {
+  name <- x
+  cts <- ReadMtx(mtx = paste0(x,'/',x,'_matrix.mtx.gz'),
+          features = paste0(x,'/',x,'_features.tsv.gz'),
+          cells = paste0(x,'/',x,'_barcodes.tsv.gz'))
+  assign(name, CreateSeuratObject(counts = cts))
+}
+
+# Merge into single Seurat object
+seurat_merged <- merge(AAV_don1, y = c(AAV_don2, KO_don1, KO_don2, ENH_don1, ENH_don2),
+                       add.cell.ids = c("AAV_don1", "AAV_don2", "KO_don1", "KO_don2", "ENH_don1", "ENH_don2"),
+                       project = "scMSI2",
+                       merge.data = TRUE)
+
+# Add sample metadata into merged Seurat object
+seurat_merged$sample <- rownames(seurat_merged@meta.data)
+seurat_merged@meta.data <- separate(seurat_merged@meta.data, col = "sample", into = c("Edit", "Donor", "Barcode"), sep = "_")
+```
+
+# QC
+
+```{r}
+# Filter to remove cells with: nFeatures <2000 or >25000, or mitoPercent >20%
+seurat_merged$mitoPercent <- PercentageFeatureSet(seurat_merged, pattern="^MT-")
+seurat_merged_filtered <- subset(seurat_merged, subset = nFeature_RNA < 25000 & nFeature_RNA > 2000 & mitoPercent < 20)
+
+# ScrubletR used to process doublet score for each cell -> scrublet_scores.csv
+
+scrublet_scores <- read.csv("/Users/gaurav/Desktop/CHResilience/scrnaseq/data/scrublet_results/scrublet_scores.csv")
+seurat_merged_filtered@meta.data$FullBarcode <- rownames(seurat_merged_filtered@meta.data)
+
+seurat_merged_filtered@meta.data <- seurat_merged_filtered@meta.data %>%
+  left_join(scrublet_scores[, c("FullBarcode", "doublet_score")], by = "FullBarcode")
+rownames(seurat_merged_filtered@meta.data) <- seurat_merged_filtered@meta.data$FullBarcode
+
+# Subset the Seurat object to include only cells with a threshold doublet_score < 0.25
+rna_obj <- subset(seurat_merged_filtered, subset = doublet_score < 0.25)
+
+# Final number of cells left for each reaction after QC and doublet removal
+table(rna_obj$Reaction)
+```
+
+# Cell type annotation
+
+```{r}
+# Load bone marrow reference map (from Andy Zeng atlas, PMID: 40294241)
+ref <- readRDS('bm_ref/BoneMarrow_RefMap_SymphonyRef.rds')
+ref$save_uwot_path <- 'bm_ref/BoneMarrow_RefMap_uwot_model.uwot'
+ref_obj <- create_ReferenceObject(ref)
+
+DefaultAssay(rna_obj) <- "RNA"
+rna_obj@meta.data$Reaction <- sub("^([^_]+_[^_]+).*", "\\1", rownames(rna_obj@meta.data))
+rna_obj@meta.data$Cell_Barcode <- rownames(rna_obj@meta.data)
+head(rna_obj@meta.data)
+
+# Map QC'ed Seurat object to the bone marrow reference
+query_obj <- map_Query(
+	exp_query = rna_obj@assays$RNA$counts,
+	metadata_query = rna_obj@meta.data,
+	ref_obj = ref,
+	vars='Reaction'
+)
+```
+
+```{r}
+# Predict celltypes by KNN classification
+query_obj <- predict_CellTypes(
+	query_obj = query_obj,
+	ref_obj = ref,
+	initial_label='initial_celltype',
+	final_label='predicted_celltype'
+)
+
+# Cell type curation
+query_obj <- subset(query_obj, subset= mapping_error_QC=='Pass')
+
+curate_list <- list(
+	HSC = c('HSC'),
+	MPP_MyLy = c('MPP-MyLy'),
+	MPP_MkEry = c('MPP-MkEry'),
+	LMPP = c('LMPP'),
+	MKP = c('Megakaryocyte Precursor'),
+	EoBasoP = c('EoBasoMast Precursor'),
+	MEP = c('MEP'),
+	BFU_E = c('BFU-E'),
+	CFU_E = c('CFU-E'),
+	ProE = c('Pro-Erythroblast'),
+	BasoE = c('Basophilic Erythroblast'),
+	PolyE = c('Polychromatic Erythroblast'),
+	OrthoE = c('Orthochromatic Erythroblast'),
+	Early_GMP = c('Early GMP'),
+	CyclingP = c('Cycling Progenitor'),
+	GMP = c('GMP-Cycle', 'GMP-Neut')
+)
+
+curated_celltype <- c()
+for (celltype in names(curate_list)){
+	print(celltype)
+	curated_celltype[query_obj$predicted_celltype %in% curate_list[[celltype]]] <- celltype
+}
+
+query_obj$curated_celltype <- curated_celltype
+query_obj$curated_celltype <- factor(query_obj$curated_celltype, levels=names(curate_list))
+
+# Incorporate BM-ref based mapping
+rna_obj <- subset(rna_obj, cells=colnames(query_obj))
+rna_obj$curated_celltype <- query_obj$curated_celltype
+print(table(rna_obj$curated_celltype))
+```
+
+# Primary Processing / Harmony
+
+```{r}
+## Primary Processing
+max_dim <- 30
+rna_obj <- NormalizeData(rna_obj, assay = "RNA")
+rna_obj <- FindVariableFeatures(rna_obj, selection='vst', nfeatures=3000)
+rna_obj <- ScaleData(rna_obj)
+
+##
+rna_obj <- RunPCA(rna_obj, features=VariableFeatures(rna_obj), npcs = max_dim, verbose = FALSE)
+rna_obj <- RunUMAP(rna_obj, reduction = 'pca', dims = 1:max_dim, reduction.name='pca_umap')
+rna_obj <- FindNeighbors(rna_obj, reduction = 'pca', dims = 1:max_dim)
+rna_obj <- FindClusters(rna_obj, algorithm=3, resolution= 3)
+rna_obj$pca_clusters <- rna_obj$seurat_clusters
+
+ ## Harmony
+rna_obj <- RunHarmony(object = rna_obj, group.by.vars = 'Reaction')
+rna_obj <- RunUMAP(rna_obj, reduction = 'harmony', dims = 1:max_dim, reduction.name='harmony_umap')
+rna_obj <- FindNeighbors(rna_obj, reduction = 'harmony', dims = 1:max_dim)
+rna_obj <- FindClusters(rna_obj, algorithm=3, resolution=3)
+rna_obj$harmony_clusters <- rna_obj$seurat_clusters; rna_obj$seurat_clusters <- NULL
+```
+
+# Differentially expressed genes (DEGs)
+
+```{r}
+rna_obj@meta.data$Edit <- sapply(strsplit(rna_obj@meta.data$Reaction, "_"), `[`, 1)
+rna_obj_hsc <- subset(rna_obj, subset=curated_celltype == "HSC") # Subset molecularly defined HSCs
+
+Idents(rna_obj_hsc) <- 'Edit'
+table(rna_obj_hsc$Edit)
+comparisons <- list(
+  list(ident.1 = 'ENH', ident.2 = 'AAV', file_name = "AAVS1-vs-ENH1.csv"),
+  list(ident.1 = 'KO', ident.2 = 'AAV', file_name = "AAVS1-vs-KO.csv")
+)
+
+for (comp in comparisons) {
+  deg_result <- FindMarkers(object = rna_obj_hsc, 
+                            ident.1 = comp$ident.1, 
+                            ident.2 = comp$ident.2, 
+                            test.use = 'wilcox', 
+                            min.pct = 0.1, 
+                            logfc.threshold = 0, 
+                            assay = 'RNA', 
+                            slot = 'data', 
+                            only.pos = FALSE)
+  
+  deg_result$gene <- rownames(deg_result)
+  deg_result$relative_exp <- 2^deg_result$avg_log2FC
+  deg_result$log_p_val_adj <- -log10(deg_result$p_val_adj)
+  deg_result <- deg_result[!(grepl("^MT-|^RPS|^RPL", deg_result$gene)), ] %>% arrange(avg_log2FC)
+  write.csv(deg_result, paste0("/deg/", comp$file_name))
+}
+```
+
+# Fig 4C - Volcano Plot
+
+```{r}
+# ENH vs AAV - volcano plot for Fig 4C
+deg_aav_enh <- read.csv("AAVS1-vs-ENH1.csv")
+deg_aav_enh$avg_log2FC <- as.numeric(deg_aav_enh$avg_log2FC)
+deg_aav_enh$p_val_adj <- as.numeric(deg_aav_enh$p_val_adj)
+
+alpha <- 0.05
+fold_change_threshold <- abs(log2(0.95))
+
+deg_aav_enh$Regulation <- ifelse(
+  deg_aav_enh$avg_log2FC > fold_change_threshold & deg_aav_enh$p_val_adj < alpha, 'Upregulated', 
+  ifelse(deg_aav_enh$avg_log2FC < -fold_change_threshold & deg_aav_enh$p_val_adj < alpha, 'Downregulated', 'Not Significant'))
+deg_aav_enh <- deg_aav_enh %>%
+  mutate(p_val_adj = ifelse(p_val_adj < 10^-170, 10^-170, p_val_adj))
+
+ggplot(deg_aav_enh, aes(x = avg_log2FC, y = -log10(p_val_adj), color = Regulation, size = Regulation)) +
+  geom_point(alpha = 0.75, size = 3) +
+  scale_color_manual(values = c('#3168B2', 'gray', '#BF2E27')) +
+  scale_size_manual(values = c(1, 1, 1)) +
+  geom_text_repel(
+    data = subset(deg_aav_enh, gene %in% c("TSPAN3")), 
+    aes(label = gene),
+    size = 2.5,
+    color = "black"
+  ) + 
+  theme_minimal() + 
+  labs(
+    x = 'Log2FC',
+    y = '-log10(P)',
+    title = 'ENH vs AAVS1'
+  ) + 
+  theme(
+    legend.position = 'none',
+    plot.background = element_rect(fill = "white"),
+    panel.grid = element_blank(),
+    axis.line = element_line(color = "black"),
+    axis.ticks = element_line(color = "black"),
+    aspect.ratio = 1.4
+  ) + 
+  coord_cartesian(xlim = c(-0.65, 0.55)) +
+  scale_x_continuous(breaks = c(-0.50, -0.25, 0, 0.25, 0.50))
+
+CairoSVG('fig4c_volcanoPlot.svg', width = 6.5, height = 8.3, pointsize = 3)
+plot
+dev.off()
+```
